@@ -86,12 +86,57 @@ export const EngineeringDocsView: React.FC<EngineeringDocsViewProps> = ({
   }, [busyAction]);
 
   if (!mission) {
+    const recentActive = missions.filter((m) => !m.archived).slice(0, 5);
     return (
       <div className="empty-workbench">
         <h2 className="section-heading">结构化工程与技术交付文档中心</h2>
         <p className="plan-summary-prose" style={{ color: 'var(--text-muted)' }}>
           融合 Cursor pstack 工程体系，从第 1 轮需求探讨到最终测试交付，全程自动沉淀 5 份结构化工程与技术文档，并支持将大任务拆解为带依赖关系的多个独立可验证子任务会话。
         </p>
+
+        {recentActive.length > 0 && (
+          <section style={{ marginTop: 18, marginBottom: 8 }}>
+            <h3 className="spec-subhead">最近活跃研发会话（点击一键接续）</h3>
+            <table className="docs-table">
+              <thead>
+                <tr>
+                  <th>会话标题</th>
+                  <th>工作区</th>
+                  <th>进度 / 状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recentActive.map((item) => {
+                  const wsParts = item.workspacePath.replace(/\/+$/, '').split('/');
+                  const repoShort = wsParts[wsParts.length - 1] || item.workspacePath;
+                  return (
+                    <tr key={item.id}>
+                      <td style={{ fontWeight: 600 }}>{item.title}</td>
+                      <td className="mono">{repoShort}/</td>
+                      <td className="tabular">
+                        {item.hillclimbSummary
+                          ? item.hillclimbSummary
+                          : item.stepCount > 0
+                            ? `${item.completedStepCount}/${item.stepCount} 步`
+                            : `${item.turnCount} 轮对话`}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <button
+                          type="button"
+                          className="text-link-btn"
+                          onClick={() => onSelectMission(item.id)}
+                        >
+                          进入会话 →
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </section>
+        )}
 
         <div className="spec-guide-grid">
           <div className="spec-guide-item">

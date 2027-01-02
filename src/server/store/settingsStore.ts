@@ -30,6 +30,7 @@ export const DEFAULT_HARNESS_CONFIG: HarnessConfig = {
   freshContextPerStep: true,
   injectAgentsMd: true,
   enableBackpressureSensors: true,
+  fastTrackGreenSteps: true,
   customSensorCommands: [],
   protectedPaths: ['.env', '.env.local', '.env.production'],
   enableDoomLoopBreaker: true,
@@ -45,6 +46,7 @@ interface StoredSettings {
   defaultSkillMode: 'auto' | 'manual';
   defaultExecutionPace: 'auto_all' | 'step_by_step';
   defaultMaxRetriesPerStep: number;
+  maxConcurrentWorkers: number;
   reuseWorkerSessionOnRetry: boolean;
   workerModel: string;
   defaultHarness: HarnessConfig;
@@ -126,6 +128,7 @@ function buildDefaultSettings(): StoredSettings {
     defaultSkillMode: 'auto',
     defaultExecutionPace: 'auto_all',
     defaultMaxRetriesPerStep: 2,
+    maxConcurrentWorkers: 3,
     reuseWorkerSessionOnRetry: true,
     workerModel: '',
     defaultHarness: { ...DEFAULT_HARNESS_CONFIG },
@@ -214,6 +217,7 @@ export class SettingsStore {
       defaultSkillMode: s.defaultSkillMode,
       defaultExecutionPace: s.defaultExecutionPace ?? 'auto_all',
       defaultMaxRetriesPerStep: s.defaultMaxRetriesPerStep,
+      maxConcurrentWorkers: Math.max(1, Math.min(8, s.maxConcurrentWorkers ?? 3)),
       reuseWorkerSessionOnRetry: s.reuseWorkerSessionOnRetry,
       workerModel: s.workerModel,
       defaultHarness: s.defaultHarness,
@@ -280,6 +284,9 @@ export class SettingsStore {
         : {}),
       ...(patch.defaultMaxRetriesPerStep !== undefined
         ? { defaultMaxRetriesPerStep: Math.max(0, Math.min(5, patch.defaultMaxRetriesPerStep)) }
+        : {}),
+      ...(patch.maxConcurrentWorkers !== undefined
+        ? { maxConcurrentWorkers: Math.max(1, Math.min(8, Math.round(patch.maxConcurrentWorkers))) }
         : {}),
       ...(patch.reuseWorkerSessionOnRetry !== undefined
         ? { reuseWorkerSessionOnRetry: patch.reuseWorkerSessionOnRetry }

@@ -8,8 +8,6 @@ import type {
   ExecutionPlan,
   HarnessConfig,
   HillclimbConfig,
-  HillclimbIterationRecord,
-  HillclimbRunState,
   Mission,
   MissionConfig,
   MissionReflectionReport,
@@ -25,13 +23,6 @@ import {
   syncMissionDocumentationSuite,
 } from '../harness/docSuiteGenerator.js';
 import { buildMissionForensicsReport } from '../harness/forensicsAnalyzer.js';
-import {
-  buildHillclimbWorkerPrompt,
-  evaluateHillclimbKeepOrRevert,
-  isHillclimbTargetReached,
-  runMultiSampleBenchmark,
-  syncHillclimbTsvLedger,
-} from '../harness/hillclimbRunner.js';
 import { syncExternalizedProgressLedger } from '../harness/progressLedger.js';
 import { applyApprovedReflections } from '../harness/reflectEngine.js';
 import { scanRepositoryGuides } from '../harness/repoGuideScanner.js';
@@ -58,11 +49,19 @@ import {
   readReferencedWorkspaceFiles,
   resolveWorkspacePath,
   runVerificationCommand,
-  searchWorkspaceFiles,
   validateOrCreateWorkspace,
   type WorkspaceBaseline,
 } from '../workspace/workspaceInspector.js';
 import { CommanderBrain } from './commanderBrain.js';
+import {
+  executeHillclimbLoop,
+  normalizeHillclimbConfig,
+} from './hillclimbExecutor.js';
+import { WorkerSlotSemaphore } from './workerSemaphore.js';
+import {
+  findUpstreamWorkstreamBlockers,
+  spawnWorkstreamChildMissions,
+} from './workstreamScheduler.js';
 
 export interface CreateMissionInput {
   goal: string;
@@ -76,10 +75,13 @@ export interface CreateMissionInput {
   };
 }
 
+const MAX_CACHED_BASELINES = 16;
+
 export class MissionOrchestrator {
   private readonly brain: CommanderBrain;
   private readonly worktreeManager: WorktreeManager;
   private readonly checkpointManager: CheckpointManager;
+  private readonly workerSemaphore: WorkerSlotSemaphore;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly baselines = new Map<string, WorkspaceBaseline>();
   private readonly pendingGuidance = new Map<string, string>();
@@ -96,6 +98,50 @@ export class MissionOrchestrator {
     this.brain = new CommanderBrain(adapters, llmClient, skillStore, tokenStore);
     this.worktreeManager = new WorktreeManager(dataDir);
     this.checkpointManager = new CheckpointManager(dataDir);
+    this.workerSemaphore = new WorkerSlotSemaphore(async () => {
+      const s = await this.settingsStore.getPublicSettings();
+      return s.maxConcurrentWorkers;
+    });
+  }
+
+  getWorkerPoolStatus(): { activeWorkers: number; queuedWorkers: number } {
+    return {
+      activeWorkers: this.workerSemaphore.activeCount,
+      queuedWorkers: this.workerSemaphore.queuedCount,
+    };
+  }
+
+  private async ensureMissionBaseline(
+    missionId: string,
+    executionPath: string
+  ): Promise<WorkspaceBaseline> {
+    const existing = this.baselines.get(missionId);
+    if (existing) {
+      // Refresh LRU insertion order
+      this.baselines.delete(missionId);
+      this.baselines.set(missionId, existing);
+      return existing;
+    }
+    const captured = await captureWorkspaceBaseline(executionPath);
+    if (this.baselines.size >= MAX_CACHED_BASELINES) {
+      const oldestKey = this.baselines.keys().next().value;
+      if (oldestKey !== undefined && !this.isMissionRunning(oldestKey)) {
+        this.baselines.delete(oldestKey);
+      }
+    }
+    this.baselines.set(missionId, captured);
+    return captured;
+  }
+
+  private evictMissionMemory(missionId: string): void {
+    this.baselines.delete(missionId);
+    this.workerSemaphore.cancelQueuedMission(missionId);
+    const prefix = `${missionId}:`;
+    for (const key of this.pendingGuidance.keys()) {
+      if (key.startsWith(prefix)) {
+        this.pendingGuidance.delete(key);
+      }
+    }
   }
 
   isMissionRunning(missionId: string): boolean {
@@ -698,6 +744,7 @@ export class MissionOrchestrator {
   }
 
   async deleteMissionResources(missionId: string): Promise<void> {
+    this.evictMissionMemory(missionId);
     const mission = await this.missionStore.get(missionId);
     if (mission?.worktree?.status === 'active') {
       await this.worktreeManager.discardWorktree(mission.worktree).catch(() => undefined);
@@ -770,13 +817,16 @@ export class MissionOrchestrator {
       mission = await this.pauseMission(missionId);
     }
     if (patch.title !== undefined && patch.title.trim()) {
-      mission.title = patch.title.trim().slice(0, 60);
+      mission.title = patch.title.trim().slice(0, 80);
     }
     if (patch.pinned !== undefined) {
       mission.pinned = patch.pinned;
     }
     if (patch.archived !== undefined) {
       mission.archived = patch.archived;
+      if (patch.archived) {
+        this.evictMissionMemory(missionId);
+      }
     }
     if (patch.tags !== undefined) {
       mission.tags = patch.tags.map((t) => t.trim()).filter(Boolean).slice(0, 8);
@@ -891,238 +941,18 @@ export class MissionOrchestrator {
     workstreamIds?: string[]
   ): Promise<{ parentMission: Mission; spawnedMissions: Mission[] }> {
     const parent = await this.requireMission(parentMissionId);
-    const workstreams = parent.spec?.workstreams ?? [];
-    if (workstreams.length === 0) {
-      throw new Error('当前任务尚未包含多子任务拆解单元 (Workstreams)，请先在对话中让指挥官拆解大任务');
-    }
-
-    const targets = workstreams.filter((ws) => {
-      if (ws.spawnedMissionId) return false;
-      if (workstreamIds && workstreamIds.length > 0) {
-        return workstreamIds.includes(ws.id);
-      }
-      return true;
+    return spawnWorkstreamChildMissions({
+      parent,
+      workstreamIds,
+      missionStore: this.missionStore,
     });
-
-    if (targets.length === 0) {
-      throw new Error('所选子任务单元均已派生为独立会话，可在左侧会话栏直接切换查看');
-    }
-
-    const spawnedMissions: Mission[] = [];
-    if (!Array.isArray(parent.childMissionIds)) {
-      parent.childMissionIds = [];
-    }
-
-    for (const ws of targets) {
-      const now = new Date().toISOString();
-      const childId = crypto.randomUUID();
-      const extractedCmdMatch = ws.verificationPlan.match(/`([^`]+)`/);
-      const verificationCommand = extractedCmdMatch ? extractedCmdMatch[1].trim() : '';
-
-      const depTitles = ws.dependsOnIds
-        .map((depId) => workstreams.find((w) => w.id === depId)?.title || depId)
-        .filter(Boolean);
-
-      const childStep: PlanStep = {
-        id: `step-${crypto.randomUUID().slice(0, 8)}`,
-        title: ws.title,
-        objective: ws.goalAndScope,
-        targetFiles: [...ws.targetFiles],
-        verificationCommand,
-        acceptanceCriteria: [
-          ws.verificationPlan,
-          ...(depTitles.length > 0 ? [`确认前置依赖单元已完成: ${depTitles.join(', ')}`] : []),
-        ],
-        skillIds: parent.plan?.activatedSkillIds ?? ['pstack-poteto-playbook'],
-        status: 'pending',
-        attempts: [],
-      };
-
-      const childMission: Mission = {
-        id: childId,
-        parentMissionId: parent.id,
-        sourceWorkstreamId: ws.id,
-        title: `[子任务 ${ws.order}] ${ws.title}`.slice(0, 56),
-        goal: ws.goalAndScope,
-        workspacePath: parent.workspacePath,
-        executionPath: parent.workspacePath,
-        status: 'awaiting_approval',
-        createdAt: now,
-        updatedAt: now,
-        pinned: false,
-        archived: false,
-        tags: Array.from(new Set([...(parent.tags ?? []), `epic:${parent.id.slice(0, 6)}`])),
-        config: {
-          ...parent.config,
-          selectedSkillIds: [...parent.config.selectedSkillIds],
-          harness: {
-            ...parent.config.harness,
-            useGitWorktree: ws.canParallelize || parent.config.harness.useGitWorktree,
-            customSensorCommands: [...parent.config.harness.customSensorCommands],
-            protectedPaths: [...parent.config.harness.protectedPaths],
-          },
-        },
-        messages: [
-          {
-            id: crypto.randomUUID(),
-            role: 'system',
-            content: `本会话由母任务「${parent.title}」的子单元 #${ws.order} (${ws.id}) 拆解派生。${
-              depTitles.length > 0
-                ? `前置依赖单元：${depTitles.join('、')}。`
-                : '无前置阻塞，可直接基于主干独立推进。'
-            }${
-              ws.canParallelize
-                ? '已自动开启 Git Worktree 沙箱分支隔离以支持多会话并发执行。'
-                : ''
-            }`,
-            createdAt: now,
-          },
-          {
-            id: crypto.randomUUID(),
-            role: 'commander',
-            content: `已为你载入子任务 **${ws.title}** 的独立规格与可执行计划：\n- **交付范围**：${ws.goalAndScope}\n- **目标文件**：${
-              ws.targetFiles.join(', ') || '按需定位'
-            }\n- **独立验收标准**：${ws.verificationPlan}\n\n你可以直接在下方继续多轮细化本子任务，或点击确认立即调度 CLI 执行器落地。`,
-            createdAt: now,
-            specVersion: 1,
-            planVersion: 1,
-            readyForApproval: true,
-          },
-        ],
-        spec: {
-          version: 1,
-          updatedAt: now,
-          playbook: parent.spec?.playbook ?? 'feature',
-          complexityTier: 'single_unit',
-          problemAndGoal: ws.goalAndScope,
-          dataShapesAndContracts: parent.spec?.dataShapesAndContracts,
-          confirmedDecisions: [
-            ...(parent.spec?.confirmedDecisions ?? []),
-            `归属母任务「${parent.title}」拆分子单元 ${ws.id} (${ws.title})`,
-          ],
-          technicalDesign: parent.spec?.technicalDesign || ws.goalAndScope,
-          edgeCasesAndConstraints: [...(parent.spec?.edgeCasesAndConstraints ?? [])],
-          openQuestions: [],
-        },
-        plan: {
-          version: 1,
-          summary: ws.goalAndScope,
-          architectureNotes:
-            parent.spec?.dataShapesAndContracts || parent.plan?.architectureNotes || '',
-          safetyInvariant: parent.plan?.safetyInvariant,
-          tradeoffs: parent.plan?.tradeoffs ? [...parent.plan.tradeoffs] : undefined,
-          risksAndBoundaries: [...(parent.spec?.edgeCasesAndConstraints ?? [])],
-          activatedSkillIds: [...(parent.plan?.activatedSkillIds ?? ['pstack-poteto-playbook'])],
-          steps: [childStep],
-        },
-        planVersion: 1,
-        currentStepIndex: 0,
-        events: [
-          {
-            id: crypto.randomUUID(),
-            timestamp: now,
-            kind: 'plan_ready',
-            title: `已从母任务派生子单元会话: ${ws.title}`,
-            detail: ws.goalAndScope,
-          },
-        ],
-        decisionTrail: [
-          {
-            ts: now,
-            phase: 'start',
-            decision: `从母任务 ${parent.id.slice(0, 8)} 派生独立可验证子单元 ${ws.id}`,
-            why: ws.canParallelize
-              ? '该子单元文件边界独立，支持独立 Worktree 并行开发与验证'
-              : '按 sequence-verifiable-units 原则拆分独立交付闭环',
-            evidence: ws.targetFiles.join(', ') || ws.id,
-            result: 'ready for execution',
-          },
-        ],
-        tokenUsage: createEmptyMissionTokenSummary(),
-        checkpoints: [],
-        repoGuide: parent.repoGuide,
-      };
-
-      await syncMissionDocumentationSuite(childMission);
-      await this.missionStore.save(childMission);
-
-      ws.spawnedMissionId = childId;
-      parent.childMissionIds.push(childId);
-      spawnedMissions.push(childMission);
-
-      appendDecisionLog(parent, {
-        phase: 'decompose',
-        decision: `将子单元 ${ws.id}「${ws.title}」派生为独立会话 ${childId.slice(0, 8)}`,
-        why: ws.canParallelize ? '无共享写状态，启用独立会话并行加速' : '拆分独立验证边界控制单次变更规模',
-        evidence: `childMission=${childId.slice(0, 8)}`,
-        result: 'spawned',
-      });
-    }
-
-    parent.messages.push({
-      id: crypto.randomUUID(),
-      role: 'system',
-      content: `已按任务拆解拓扑派生 ${spawnedMissions.length} 个独立子任务会话：${spawnedMissions
-        .map((m) => `「${m.title}」`)
-        .join('、')}。可在左侧多会话栏或顶部「会话调度盘」并行调度执行。`,
-      createdAt: new Date().toISOString(),
-    });
-
-    await syncMissionDocumentationSuite(parent);
-    await this.missionStore.save(parent);
-    await this.missionStore.appendOrUpdateCommandEvent(parent.id, {
-      kind: 'subtask_spawned',
-      title: `已拆解派生 ${spawnedMissions.length} 个独立子任务会话`,
-      detail: spawnedMissions.map((m) => m.title).join(' · '),
-    });
-
-    return { parentMission: parent, spawnedMissions };
   }
 
   /**
    * Checks whether a spawned child workstream session has any unfinished or unmerged upstream dependencies.
    */
   async checkUpstreamWorkstreamBlockers(mission: Mission): Promise<string[]> {
-    if (!mission.parentMissionId || !mission.sourceWorkstreamId) {
-      return [];
-    }
-    const parent = await this.missionStore.get(mission.parentMissionId);
-    const workstreams = parent?.spec?.workstreams;
-    if (!parent || !workstreams || workstreams.length === 0) {
-      return [];
-    }
-    const myWs = workstreams.find((w) => w.id === mission.sourceWorkstreamId);
-    if (!myWs || myWs.dependsOnIds.length === 0) {
-      return [];
-    }
-
-    const blockers: string[] = [];
-    for (const depId of myWs.dependsOnIds) {
-      const depWs = workstreams.find((w) => w.id === depId);
-      if (!depWs) continue;
-
-      if (depWs.spawnedMissionId) {
-        const depChild = await this.missionStore.get(depWs.spawnedMissionId);
-        if (!depChild) continue;
-        if (depChild.status !== 'completed') {
-          blockers.push(`子单元 ${depWs.id}「${depChild.title}」尚未交付完成`);
-        } else if (depChild.worktree?.status === 'active') {
-          blockers.push(
-            `子单元 ${depWs.id}「${depChild.title}」的隔离分支 (${depChild.worktree.branchName}) 尚未合并回主分支`
-          );
-        }
-      } else {
-        // Upstream blocking unit is executed in the parent Epic session itself
-        if (parent.status !== 'completed') {
-          blockers.push(`母会话前置阶段 ${depWs.id}「${depWs.title}」尚未交付完成`);
-        } else if (parent.worktree?.status === 'active') {
-          blockers.push(
-            `母会话「${parent.title}」的隔离分支 (${parent.worktree.branchName}) 尚未合并回主分支`
-          );
-        }
-      }
-    }
-    return blockers;
+    return findUpstreamWorkstreamBlockers(mission, this.missionStore);
   }
 
   /**
@@ -1255,6 +1085,9 @@ export class MissionOrchestrator {
           const m = await this.missionStore.get(id);
           if (m) {
             m.archived = action === 'archive_selected';
+            if (m.archived) {
+              this.evictMissionMemory(id);
+            }
             await this.missionStore.save(m);
             affectedCount += 1;
           }
@@ -1287,6 +1120,7 @@ export class MissionOrchestrator {
           const m = await this.missionStore.get(s.id);
           if (m) {
             m.archived = true;
+            this.evictMissionMemory(s.id);
             await this.missionStore.save(m);
             affectedCount += 1;
           }
@@ -1537,13 +1371,24 @@ export class MissionOrchestrator {
   private async runExecutionLoop(missionId: string): Promise<void> {
     const controller = new AbortController();
     this.activeControllers.set(missionId, controller);
+    let releaseWorkerSlot: (() => void) | undefined;
 
     try {
+      releaseWorkerSlot = await this.workerSemaphore.acquire(
+        missionId,
+        controller.signal,
+        ({ position, activeCount, limit }) => {
+          void this.missionStore.appendOrUpdateCommandEvent(missionId, {
+            kind: 'status_changed',
+            title: `等待执行并发槽位 (队列第 ${position} 位 · 当前运行 ${activeCount}/${limit})，槽位释放后自动启动`,
+          });
+        }
+      );
+
+      if (controller.signal.aborted) return;
+
       let mission = await this.requireMission(missionId);
-      if (!this.baselines.has(missionId)) {
-        const base = await captureWorkspaceBaseline(mission.executionPath);
-        this.baselines.set(missionId, base);
-      }
+      await this.ensureMissionBaseline(missionId, mission.executionPath);
 
       if (mission.config.harness.enableCheckpoints && mission.checkpoints.length === 0) {
         const baseCp = await this.checkpointManager.createCheckpoint({
@@ -1716,9 +1561,8 @@ export class MissionOrchestrator {
         });
       }
     } finally {
-      if (this.activeControllers.get(missionId) === controller) {
-        this.activeControllers.delete(missionId);
-      }
+      releaseWorkerSlot?.();
+      this.releaseController(missionId, controller);
     }
   }
 
@@ -2148,36 +1992,13 @@ export class MissionOrchestrator {
       throw new Error('当前会话已有正在运行的任务或实验，请先暂停后再启动科学爬山循环');
     }
 
-    const benchmarkCommand = rawConfig.benchmarkCommand.trim();
-    if (!benchmarkCommand) {
-      throw new Error('请填写可重复运行的基准测量命令 (Benchmark Command)');
-    }
+    const config = normalizeHillclimbConfig(rawConfig);
 
     const workerAdapter = await this.adapters.get(mission.config.workerAdapter);
     const health = await workerAdapter.detect();
     if (!health.available) {
       throw new Error(`所选执行器「${health.label}」未就绪，请先检查 CLI 配置`);
     }
-
-    const config: HillclimbConfig = {
-      metricName: (rawConfig.metricName || '核心性能指标').trim(),
-      metricUnit: (rawConfig.metricUnit || 'ms').trim(),
-      direction: rawConfig.direction === 'higher_is_better' ? 'higher_is_better' : 'lower_is_better',
-      benchmarkCommand,
-      metricPattern: (rawConfig.metricPattern || '').trim(),
-      regressionGateCommand: (rawConfig.regressionGateCommand || '').trim(),
-      frozenBenchmarkPaths: (rawConfig.frozenBenchmarkPaths ?? [])
-        .map((p) => p.trim())
-        .filter(Boolean),
-      sampleRuns: Math.max(1, Math.min(9, Math.round(rawConfig.sampleRuns ?? 3))),
-      minImprovementPct: Math.max(0.1, Number(rawConfig.minImprovementPct ?? 1.5)),
-      maxIterations: Math.max(1, Math.min(12, Math.round(rawConfig.maxIterations ?? 3))),
-      minIterationsFloor: Math.max(1, Math.round(rawConfig.minIterationsFloor ?? 1)),
-      targetValue:
-        rawConfig.targetValue !== undefined && Number.isFinite(Number(rawConfig.targetValue))
-          ? Number(rawConfig.targetValue)
-          : undefined,
-    };
 
     const now = new Date().toISOString();
     mission.hillclimb = {
@@ -2206,414 +2027,35 @@ export class MissionOrchestrator {
   private async runHillclimbLoop(missionId: string): Promise<void> {
     const controller = new AbortController();
     this.activeControllers.set(missionId, controller);
+    let releaseWorkerSlot: (() => void) | undefined;
 
     try {
-      let mission = await this.requireMission(missionId);
-      const hc = mission.hillclimb;
-      if (!hc) return;
-      const cfg = hc.config;
-      const unit = cfg.metricUnit ? ` ${cfg.metricUnit}` : '';
-
-      if (!this.baselines.has(missionId)) {
-        const base = await captureWorkspaceBaseline(mission.executionPath);
-        this.baselines.set(missionId, base);
-      }
-
-      // 1. Pre-flight Regression Gate check before freezing baseline
-      if (cfg.regressionGateCommand) {
-        await this.missionStore.appendOrUpdateCommandEvent(missionId, {
-          kind: 'commander_thought',
-          title: `Hillclimb 基线前检: 验证回归测试门禁 (${cfg.regressionGateCommand})`,
-        });
-        const regRes = await runVerificationCommand(
-          cfg.regressionGateCommand,
-          mission.executionPath,
-          controller.signal
-        );
-        if (regRes.exitCode !== 0) {
-          throw new Error(
-            `启动前回归测试门禁未通过 (exit ${regRes.exitCode})，按 pstack Hillclimb 规范需先保持绿灯基线再启动优化:\n${[
-              regRes.stdout,
-              regRes.stderr,
-            ]
-              .filter(Boolean)
-              .join('\n')
-              .slice(0, 400)}`
-          );
-        }
-      }
-
-      // 2. Measure Frozen Baseline (Median of N)
-      await this.missionStore.appendOrUpdateCommandEvent(missionId, {
-        kind: 'commander_thought',
-        title: `正在冻结测量基线 (采样 ${cfg.sampleRuns} 次取中位数): ${cfg.benchmarkCommand}`,
-      });
-      const baseBench = await runMultiSampleBenchmark({
-        executionPath: mission.executionPath,
-        config: cfg,
-        signal: controller.signal,
-      });
-      if (!baseBench.ok || !baseBench.stats) {
-        throw new Error(`基线测量失败: ${baseBench.errorDetail || '无法解析数值指标'}`);
-      }
-
-      const baseCp = await this.checkpointManager.createCheckpoint({
+      releaseWorkerSlot = await this.workerSemaphore.acquire(
         missionId,
-        executionPath: mission.executionPath,
-        label: `Hillclimb #0 基线快照 (${baseBench.stats.median}${unit})`,
-        stepIndex: mission.currentStepIndex,
-        changedFilesCount: mission.latestDiff?.files.length ?? 0,
-      });
-
-      mission = await this.requireMission(missionId);
-      mission.checkpoints.push(baseCp);
-      mission.hillclimb!.baseline = baseBench.stats;
-      mission.hillclimb!.baselineCheckpointId = baseCp.id;
-      mission.hillclimb!.bestStats = baseBench.stats;
-      mission.hillclimb!.bestCheckpointId = baseCp.id;
-      await syncHillclimbTsvLedger(mission.executionPath, mission.hillclimb!);
-      await this.missionStore.save(mission);
-
-      await this.missionStore.appendOrUpdateCommandEvent(missionId, {
-        kind: 'hillclimb_iteration',
-        title: `已冻结基线: ${cfg.metricName} = ${baseBench.stats.median}${unit} (范围 [${baseBench.stats.min}..${baseBench.stats.max}]，波动 ${baseBench.stats.spreadPct}%)`,
-        passed: true,
-      });
-
-      let bestCp = baseCp;
-      let bestStats = baseBench.stats;
-
-      // 3. Iterative Hypothesis -> Delegate -> Gate -> Measure -> Keep or Revert loop
-      for (let iter = 1; iter <= cfg.maxIterations; iter++) {
-        if (controller.signal.aborted) return;
-        mission = await this.requireMission(missionId);
-        const iterStarted = Date.now();
-
-        const workspaceContext = await buildWorkspaceContextSummary(mission.executionPath);
-        const allSourceFiles = await searchWorkspaceFiles(mission.executionPath, '', 24);
-        const frozenSet = new Set(cfg.frozenBenchmarkPaths);
-        const candidateRelPaths = allSourceFiles
-          .filter((f) => !frozenSet.has(f) && !f.startsWith('.codeagent'))
-          .slice(0, 6);
-        const candidateSnippets = await readReferencedWorkspaceFiles(
-          mission.executionPath,
-          candidateRelPaths,
-          ''
-        );
-
-        const { proposal, tokenRecord } = await this.brain.proposeHillclimbHypothesis({
-          mission,
-          state: mission.hillclimb!,
-          iteration: iter,
-          workspaceContext,
-          candidateSnippets,
-          signal: controller.signal,
-        });
-
-        mission = await this.requireMission(missionId);
-        await this.appendTokenRecordToMission(mission, tokenRecord);
-
-        await this.missionStore.appendOrUpdateCommandEvent(missionId, {
-          kind: 'commander_thought',
-          title: `Hillclimb 第 ${iter}/${cfg.maxIterations} 轮假设 [${proposal.limiter}]: ${proposal.hypothesis}`,
-          detail: proposal.workerInstruction,
-        });
-
-        const adapter = await this.adapters.get(mission.config.workerAdapter);
-        const iterBaseline = await captureWorkspaceBaseline(mission.executionPath);
-        const workerPrompt = buildHillclimbWorkerPrompt({
-          config: cfg,
-          iteration: iter,
-          proposal,
-        });
-
-        const workerStarted = Date.now();
-        const workerRes = await adapter.run(
-          {
-            prompt: workerPrompt,
-            workspacePath: mission.executionPath,
-            sandboxMode: mission.config.sandboxMode,
-            model: mission.config.workerModel || undefined,
-            signal: controller.signal,
-          },
-          {
-            onCommandEvent: (cmd) => {
-              void this.missionStore.appendOrUpdateCommandEvent(missionId, {
-                kind: 'worker_command',
-                title: `[Hillclimb #${iter}] ${cmd.command}`,
-                command: cmd.command,
-                commandItemId: `hc_${iter}_${cmd.itemId}`,
-                commandStatus: cmd.status,
-                exitCode: cmd.exitCode,
-                output: cmd.output.slice(0, 6000),
-              });
-            },
-          }
-        );
-
-        if (controller.signal.aborted) return;
-
-        mission = await this.requireMission(missionId);
-        if (workerRes.tokenUsage && workerRes.tokenUsage.totalTokens > 0) {
-          const wRec: TokenCallRecord = {
-            id: crypto.randomUUID(),
-            timestamp: new Date().toISOString(),
-            missionId,
-            actor: 'worker',
-            phase: 'execution',
-            providerId: `worker:${adapter.id}`,
-            model: mission.config.workerModel || adapter.label,
-            inputTokens: workerRes.tokenUsage.inputTokens,
-            outputTokens: workerRes.tokenUsage.outputTokens,
-            cachedTokens: workerRes.tokenUsage.cachedTokens,
-            reasoningTokens: workerRes.tokenUsage.reasoningTokens,
-            totalTokens: workerRes.tokenUsage.totalTokens,
-            durationMs: Date.now() - workerStarted,
-          };
-          await this.tokenStore.recordCall(wRec);
-          await this.appendTokenRecordToMission(mission, wRec);
+        controller.signal,
+        ({ position, activeCount, limit }) => {
+          void this.missionStore.appendOrUpdateCommandEvent(missionId, {
+            kind: 'status_changed',
+            title: `Hillclimb 实验排队等待并发槽位 (队列第 ${position} 位 · 当前运行 ${activeCount}/${limit})`,
+          });
         }
-
-        const iterDiff = await captureWorkspaceDiff(mission.executionPath, iterBaseline);
-        const changedFiles = iterDiff.files.map((f) => f.path);
-
-        // Anti-cheat & Backpressure Sensor Gate (locks frozenBenchmarkPaths automatically!)
-        const effectiveHarness: HarnessConfig = {
-          ...mission.config.harness,
-          enableBackpressureSensors: true,
-          protectedPaths: Array.from(
-            new Set([...mission.config.harness.protectedPaths, ...cfg.frozenBenchmarkPaths])
-          ),
-        };
-        const sensorRes = await runBackpressureSensorPipeline({
-          executionPath: mission.executionPath,
-          harness: effectiveHarness,
-          stepBaseline: iterBaseline,
-          stepDiff: iterDiff,
-          signal: controller.signal,
-        });
-
-        let iterRecord: HillclimbIterationRecord;
-
-        if (!workerRes.success || !sensorRes.passed || changedFiles.length === 0) {
-          await this.checkpointManager.rollbackToCheckpoint(mission.executionPath, bestCp);
-          const failReason = !sensorRes.passed
-            ? `触发传感器/反作弊护栏拦截 (${sensorRes.checks
-                .filter((c) => !c.passed)
-                .map((c) => c.detail)
-                .join('; ')})，已回滚`
-            : changedFiles.length === 0
-              ? '本轮未产生有效源码变更，跳过并回滚'
-              : `CLI 执行器异常 (${workerRes.stderr || workerRes.finalMessage})，已回滚`;
-
-          iterRecord = {
-            iteration: iter,
-            timestamp: new Date().toISOString(),
-            limiter: proposal.limiter,
-            hypothesis: proposal.hypothesis,
-            changeSummary: workerRes.finalMessage.slice(0, 140),
-            changedFiles,
-            beforeMedian: bestStats.median,
-            testsPassed: false,
-            verdict: 'reverted',
-            verdictReason: failReason.slice(0, 220),
-            durationMs: Date.now() - iterStarted,
-          };
-        } else {
-          // Regression Test Gate
-          let regPassed = true;
-          let regErrSnippet = '';
-          if (cfg.regressionGateCommand) {
-            const regRes = await runVerificationCommand(
-              cfg.regressionGateCommand,
-              mission.executionPath,
-              controller.signal
-            );
-            regPassed = regRes.exitCode === 0;
-            if (!regPassed) {
-              regErrSnippet = [regRes.stdout, regRes.stderr].filter(Boolean).join(' ').slice(0, 180);
-            }
-          }
-
-          if (!regPassed) {
-            await this.checkpointManager.rollbackToCheckpoint(mission.executionPath, bestCp);
-            iterRecord = {
-              iteration: iter,
-              timestamp: new Date().toISOString(),
-              limiter: proposal.limiter,
-              hypothesis: proposal.hypothesis,
-              changeSummary: changedFiles.join(', '),
-              changedFiles,
-              beforeMedian: bestStats.median,
-              testsPassed: false,
-              verdict: 'reverted',
-              verdictReason: `破坏回归测试门禁 (${regErrSnippet || 'exit != 0'})，已立即回滚至上一绿灯基线`,
-              durationMs: Date.now() - iterStarted,
-            };
-          } else {
-            // Measure After Metric (Median of N)
-            const afterBench = await runMultiSampleBenchmark({
-              executionPath: mission.executionPath,
-              config: cfg,
-              signal: controller.signal,
-            });
-
-            if (!afterBench.ok || !afterBench.stats) {
-              await this.checkpointManager.rollbackToCheckpoint(mission.executionPath, bestCp);
-              iterRecord = {
-                iteration: iter,
-                timestamp: new Date().toISOString(),
-                limiter: proposal.limiter,
-                hypothesis: proposal.hypothesis,
-                changeSummary: changedFiles.join(', '),
-                changedFiles,
-                beforeMedian: bestStats.median,
-                testsPassed: true,
-                verdict: 'reverted',
-                verdictReason: `基准测量报错 (${afterBench.errorDetail || '无有效指标'})，已回滚`,
-                durationMs: Date.now() - iterStarted,
-              };
-            } else {
-              const judgment = evaluateHillclimbKeepOrRevert({
-                beforeMedian: bestStats.median,
-                afterStats: afterBench.stats,
-                direction: cfg.direction,
-                minImprovementPct: cfg.minImprovementPct,
-              });
-
-              if (judgment.verdict === 'kept') {
-                const overallDiff = await captureWorkspaceDiff(
-                  mission.executionPath,
-                  this.baselines.get(missionId)
-                );
-                const newBestCp = await this.checkpointManager.createCheckpoint({
-                  missionId,
-                  executionPath: mission.executionPath,
-                  label: `Hillclimb #${iter} 晋级基线 (${afterBench.stats.median}${unit})`,
-                  stepIndex: mission.currentStepIndex,
-                  changedFilesCount: overallDiff.files.length,
-                });
-                bestCp = newBestCp;
-                bestStats = afterBench.stats;
-                mission = await this.requireMission(missionId);
-                mission.checkpoints.push(newBestCp);
-                mission.latestDiff = overallDiff;
-                mission.hillclimb!.bestStats = bestStats;
-                mission.hillclimb!.bestCheckpointId = newBestCp.id;
-                mission.hillclimb!.bestIteration = iter;
-
-                const baseMed = mission.hillclimb!.baseline!.median;
-                const baseDenom = Math.abs(baseMed) > 1e-9 ? Math.abs(baseMed) : 1;
-                const cumRaw = ((bestStats.median - baseMed) / baseDenom) * 100;
-                mission.hillclimb!.cumulativeImprovementPct = Number(
-                  (cfg.direction === 'lower_is_better' ? -cumRaw : cumRaw).toFixed(2)
-                );
-
-                iterRecord = {
-                  iteration: iter,
-                  timestamp: new Date().toISOString(),
-                  limiter: proposal.limiter,
-                  hypothesis: proposal.hypothesis,
-                  changeSummary: workerRes.finalMessage.replace(/\s+/g, ' ').trim().slice(0, 140) || changedFiles.join(', '),
-                  changedFiles,
-                  beforeMedian: iterRecordBeforeMedian(mission.hillclimb!, iter, baseMed),
-                  afterStats: afterBench.stats,
-                  deltaPct: judgment.deltaPct,
-                  testsPassed: true,
-                  verdict: 'kept',
-                  verdictReason: judgment.reason,
-                  checkpointId: newBestCp.id,
-                  durationMs: Date.now() - iterStarted,
-                };
-              } else {
-                await this.checkpointManager.rollbackToCheckpoint(mission.executionPath, bestCp);
-                iterRecord = {
-                  iteration: iter,
-                  timestamp: new Date().toISOString(),
-                  limiter: proposal.limiter,
-                  hypothesis: proposal.hypothesis,
-                  changeSummary: changedFiles.join(', '),
-                  changedFiles,
-                  beforeMedian: bestStats.median,
-                  afterStats: afterBench.stats,
-                  deltaPct: judgment.deltaPct,
-                  testsPassed: true,
-                  verdict: 'reverted',
-                  verdictReason: judgment.reason,
-                  durationMs: Date.now() - iterStarted,
-                };
-              }
-            }
-          }
-        }
-
-        mission = await this.requireMission(missionId);
-        mission.hillclimb!.iterations.push(iterRecord);
-        await syncHillclimbTsvLedger(mission.executionPath, mission.hillclimb!);
-        await this.missionStore.save(mission);
-
-        await this.missionStore.appendOrUpdateCommandEvent(missionId, {
-          kind: 'hillclimb_iteration',
-          title: `Hillclimb 第 ${iter} 轮 [${iterRecord.verdict === 'kept' ? '保留晋级 KEPT' : '自动回滚 REVERTED'}]: ${
-            iterRecord.beforeMedian
-          }${unit} -> ${iterRecord.afterStats ? `${iterRecord.afterStats.median}${unit}` : 'ERR'}`,
-          detail: `${iterRecord.hypothesis}\n结论: ${iterRecord.verdictReason}`,
-          passed: iterRecord.verdict === 'kept',
-        });
-
-        // Stop predicate: pairs target value with minIterationsFloor so lucky early noise doesn't cut exploration short
-        if (
-          iter >= Math.max(1, cfg.minIterationsFloor) &&
-          isHillclimbTargetReached(bestStats.median, cfg)
-        ) {
-          mission = await this.requireMission(missionId);
-          mission.hillclimb!.stopReason = `在第 ${iter} 轮达成预设目标阈值 (${bestStats.median}${unit}) 且满足最少探索轮数 (${cfg.minIterationsFloor} 轮)`;
-          await this.missionStore.save(mission);
-          break;
-        }
-      }
-
-      const done = await this.requireMission(missionId);
-      const hcDone = done.hillclimb!;
-      hcDone.status = 'completed';
-      hcDone.finishedAt = new Date().toISOString();
-      if (!hcDone.stopReason) {
-        hcDone.stopReason = `已完成全部 ${hcDone.iterations.length} 轮科学爬山迭代`;
-      }
-      await syncHillclimbTsvLedger(done.executionPath, hcDone);
-
-      done.latestDiff = await captureWorkspaceDiff(
-        done.executionPath,
-        this.baselines.get(missionId)
       );
-      done.status = 'completed';
-      const keptCount = hcDone.iterations.filter((x) => x.verdict === 'kept').length;
-      const revCount = hcDone.iterations.length - keptCount;
-      const summaryText = `pstack Hillclimb 科学爬山实验完成：共探索 ${hcDone.iterations.length} 轮单一假设（保留晋级 ${keptCount} 轮，自动回滚 ${revCount} 轮），指标「${cfg.metricName}」从基线 ${hcDone.baseline?.median}${unit} 优化至 ${hcDone.bestStats?.median}${unit}（累计净改善 +${hcDone.cumulativeImprovementPct}%）。实验全记录已写入 .codeagent/hillclimb.tsv。`;
 
-      appendDecisionLog(done, {
-        phase: 'hillclimb',
-        decision: `完成 ${hcDone.iterations.length} 轮科学爬山调优 (${cfg.metricName})`,
-        why: hcDone.stopReason,
-        evidence: `${hcDone.baseline?.median}${unit} -> ${hcDone.bestStats?.median}${unit} (+${hcDone.cumulativeImprovementPct}%, kept=${keptCount})`,
-        result: keptCount > 0 ? 'improved & verified' : 'baseline preserved',
-      });
-      await syncMissionDocumentationSuite(done);
+      if (controller.signal.aborted) return;
 
-      done.finalSummary = summaryText;
-      done.messages.push({
-        id: crypto.randomUUID(),
-        role: 'commander',
-        stepBadge: `Hillclimb +${hcDone.cumulativeImprovementPct}%`,
-        content: summaryText,
-        createdAt: new Date().toISOString(),
-      });
-
-      this.releaseController(missionId, controller);
-      await this.missionStore.save(done);
-      await this.missionStore.appendOrUpdateCommandEvent(missionId, {
-        kind: 'mission_completed',
-        title: summaryText,
+      await executeHillclimbLoop({
+        missionId,
+        signal: controller.signal,
+        missionStore: this.missionStore,
+        adapters: this.adapters,
+        brain: this.brain,
+        checkpointManager: this.checkpointManager,
+        tokenStore: this.tokenStore,
+        ensureBaseline: (id, execPath) => this.ensureMissionBaseline(id, execPath),
+        getBaseline: (id) => this.baselines.get(id),
+        appendTokenRecord: (m, rec) => this.appendTokenRecordToMission(m, rec),
+        requireMission: (id) => this.requireMission(id),
+        onFinishBeforeSave: () => this.releaseController(missionId, controller),
       });
     } catch (err: unknown) {
       if (controller.signal.aborted) return;
@@ -2636,6 +2078,7 @@ export class MissionOrchestrator {
         });
       }
     } finally {
+      releaseWorkerSlot?.();
       this.releaseController(missionId, controller);
     }
   }
@@ -2671,13 +2114,17 @@ export class MissionOrchestrator {
 }
 
 function cleanInitialSessionTitle(goal: string): string {
-  const stripped = goal
+  const firstLine = goal.split(/\r?\n/)[0] || goal;
+  const stripped = firstLine
     .replace(/@[A-Za-z0-9_./-]+/g, '')
     .replace(/^(请)?(结合|阅读|查看|参考|检查|按照|按)\s*(与|和|及)?\s*[，,、:\s]*/u, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  const candidate = stripped || goal.trim();
-  return candidate.slice(0, 48);
+  const candidate = stripped || firstLine.trim() || goal.trim();
+  if (candidate.length <= 72) {
+    return candidate;
+  }
+  return `${candidate.slice(0, 71).trimEnd()}…`;
 }
 
 function formatDialogueMode(m: DialogueMode): string {
@@ -2704,18 +2151,4 @@ function formatPhase(phase: TokenCallRecord['phase']): string {
     case 'probe':
       return '连通性测试';
   }
-}
-
-function iterRecordBeforeMedian(
-  hc: HillclimbRunState,
-  currentIter: number,
-  fallbackBase: number
-): number {
-  for (let i = hc.iterations.length - 1; i >= 0; i--) {
-    const prev = hc.iterations[i];
-    if (prev.iteration < currentIter && prev.verdict === 'kept' && prev.afterStats) {
-      return prev.afterStats.median;
-    }
-  }
-  return fallbackBase;
 }

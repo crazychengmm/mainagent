@@ -4,6 +4,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { AdapterHealth, WorkerProfile } from '../../shared/types.js';
+import { resolveMacJavaHomeEnv } from './agyAdapter.js';
+import { safeWriteStdin, terminateProcessTree } from './processUtils.js';
 import type {
   WorkerAdapter,
   WorkerCallbacks,
@@ -196,6 +198,17 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async run(options: WorkerRunOptions, callbacks?: WorkerCallbacks): Promise<WorkerRunResult> {
+    const binaryPath = await resolveBinaryPath(this.executable);
+    if (!binaryPath) {
+      return {
+        success: false,
+        exitCode: 127,
+        finalMessage: `找不到 Codex CLI 可执行文件 "${this.executable}"，请在「执行器中心」配置完整路径或确认其已加入 PATH`,
+        commandsRun: 0,
+        stderr: `Executable not found: ${this.executable}`,
+      };
+    }
+
     const tempId = crypto.randomUUID();
     const lastMsgFile = path.join(os.tmpdir(), `codeagent-codex-msg-${tempId}.txt`);
     const schemaFile = options.outputSchema
@@ -208,12 +221,13 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
     const args = this.buildCliArgs(options, lastMsgFile, schemaFile);
     const timeoutMs = options.timeoutMs ?? 600_000;
+    const javaEnv = await resolveMacJavaHomeEnv();
 
     try {
       return await new Promise<WorkerRunResult>((resolve) => {
-        const child = spawn(this.executable, args, {
+        const child = spawn(binaryPath, args, {
           cwd: options.workspacePath,
-          env: { ...process.env, TERM: 'xterm-256color', ...this.envVars },
+          env: { ...process.env, ...javaEnv, TERM: 'xterm-256color', ...this.envVars },
           stdio: ['pipe', 'pipe', 'pipe'],
           detached: true,
         });
@@ -228,13 +242,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         let settled = false;
 
         const killProcessGroup = () => {
-          if (child.pid) {
-            try {
-              process.kill(-child.pid, 'SIGTERM');
-            } catch {
-              child.kill('SIGTERM');
-            }
-          }
+          terminateProcessTree(child);
         };
 
         const timer = setTimeout(() => {
@@ -248,8 +256,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         };
         options.signal?.addEventListener('abort', onAbort, { once: true });
 
-        child.stdin.write(options.prompt);
-        child.stdin.end();
+        safeWriteStdin(child, options.prompt);
 
         const handleLine = (line: string) => {
           const parsed = parseCodexJsonlLine(line);
@@ -290,6 +297,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
             stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
             handleLine(line);
             newlineIdx = stdoutBuffer.indexOf('\n');
+          }
+          if (stdoutBuffer.length > 512_000) {
+            stdoutBuffer = stdoutBuffer.slice(-64_000);
           }
         });
 
@@ -433,7 +443,7 @@ export async function probeCommand(
     });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill('SIGTERM'), 4_000);
+    const timer = setTimeout(() => terminateProcessTree(child, 1_000), 4_000);
     child.stdout.on('data', (d: Buffer) => {
       stdout += d.toString('utf8');
     });

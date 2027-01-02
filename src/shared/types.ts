@@ -160,6 +160,7 @@ export interface HarnessConfig {
   freshContextPerStep: boolean;
   injectAgentsMd: boolean;
   enableBackpressureSensors: boolean;
+  fastTrackGreenSteps?: boolean;
   customSensorCommands: string[];
   protectedPaths: string[];
   enableDoomLoopBreaker: boolean;
@@ -731,6 +732,7 @@ export interface AppSettings {
   defaultSkillMode: 'auto' | 'manual';
   defaultExecutionPace: ExecutionPace;
   defaultMaxRetriesPerStep: number;
+  maxConcurrentWorkers: number;
   reuseWorkerSessionOnRetry: boolean;
   workerModel: string;
   defaultHarness: HarnessConfig;
@@ -746,6 +748,7 @@ export interface AppSettingsUpdate {
   defaultSkillMode?: 'auto' | 'manual';
   defaultExecutionPace?: ExecutionPace;
   defaultMaxRetriesPerStep?: number;
+  maxConcurrentWorkers?: number;
   reuseWorkerSessionOnRetry?: boolean;
   workerModel?: string;
   defaultHarness?: Partial<HarnessConfig>;

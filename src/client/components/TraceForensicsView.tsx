@@ -694,7 +694,7 @@ export const TraceForensicsView: React.FC<TraceForensicsViewProps> = ({
                               )
                             }
                           >
-                            复制终端续接 CLI 命令
+                            复制 CLI 续接命令
                           </button>
                         )}
                         {activeAttempt.localReproTestCommand && (
@@ -708,7 +708,7 @@ export const TraceForensicsView: React.FC<TraceForensicsViewProps> = ({
                               )
                             }
                           >
-                            复制本地测试复现命令
+                            复制测试复现命令
                           </button>
                         )}
                         {activeStepTrace?.preStepCheckpoint &&
@@ -724,7 +724,7 @@ export const TraceForensicsView: React.FC<TraceForensicsViewProps> = ({
                                 )
                               }
                             >
-                              回滚至本步前快照 ({activeStepTrace.preStepCheckpoint.label})
+                              回滚至步前快照 ({activeStepTrace.preStepCheckpoint.label})
                             </button>
                           )}
                       </div>
@@ -1002,150 +1002,224 @@ export const TraceForensicsView: React.FC<TraceForensicsViewProps> = ({
       {/* ==================== TAB 4: PSTACK /REFLECT LESSON DISTILLATION ==================== */}
       {subTab === 'reflect' && (
         <div className="docs-body">
-          <div className="action-banner" style={{ marginBottom: 14 }}>
-            <div className="action-banner-copy">
-              <h2>pstack /reflect: 把踩坑与纠正编码进确定性结构</h2>
-              <p>
-                自动挖掘本次会话中的门禁拦截、失败重试与人工纠偏，剔除一次性噪音，将 6 个月后仍有效的规则审批固化至仓库{' '}
-                <code className="mono">AGENTS.md</code>、Harness 传感器门禁或团队可复用 Skill。
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={Boolean(reflectBusy)}
-              onClick={() => void handleAnalyzeReflection()}
-            >
-              {reflectBusy === 'analyze'
-                ? `正在挖掘经验 (${reflectElapsedSec}s)...`
-                : mission.reflection
-                  ? '重新挖掘经验'
+          {!mission.reflection ? (
+            <div className="action-banner" style={{ marginBottom: 14 }}>
+              <div className="action-banner-copy">
+                <h2>pstack /reflect: 把踩坑与纠正编码进确定性结构</h2>
+                <p>
+                  自动挖掘本次会话中的门禁拦截、失败重试与人工纠偏，剔除一次性噪音，将 6 个月后仍有效的规则审批固化至仓库{' '}
+                  <code className="mono">AGENTS.md</code>、Harness 传感器门禁或团队可复用 Skill。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={Boolean(reflectBusy)}
+                onClick={() => void handleAnalyzeReflection()}
+              >
+                {reflectBusy === 'analyze'
+                  ? `正在挖掘经验 (${reflectElapsedSec}s)...`
                   : '从本次会话提炼经验'}
-            </button>
-          </div>
+              </button>
+            </div>
+          ) : (
+            (() => {
+              const acceptedItems = mission.reflection.accepted;
+              const appliedCount = acceptedItems.filter((i) => i.applied).length;
+              const pendingCount = acceptedItems.length - appliedCount;
+              const allApplied = acceptedItems.length > 0 && pendingCount === 0;
 
-          {mission.reflection && (
-            <>
-              <section className="docs-section">
-                <div className="docs-section-title-row">
-                  <h3 className="spec-subhead" style={{ marginBottom: 0 }}>
-                    待审批固化的长效经验 ({mission.reflection.accepted.length} 条)
-                  </h3>
-                  {mission.reflection.accepted.length > 0 && (
+              return (
+                <>
+                  <div
+                    className="docs-section-title-row"
+                    style={{
+                      paddingBottom: 10,
+                      marginBottom: 10,
+                      borderBottom: '1px solid var(--border-line)',
+                    }}
+                  >
+                    <div>
+                      <strong style={{ fontSize: 'var(--text-body)' }}>
+                        pstack /reflect 结构化经验防呆结果
+                      </strong>
+                      <span
+                        style={{
+                          marginLeft: 10,
+                          fontSize: 'var(--text-sm)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        已写入 {appliedCount}/{acceptedItems.length} 条 · 过滤短期噪音{' '}
+                        {mission.reflection.rejected.length} 条
+                      </span>
+                    </div>
                     <button
                       type="button"
-                      className="btn-primary"
-                      style={{ padding: '6px 13px', fontSize: 'var(--text-sm)' }}
-                      disabled={Boolean(reflectBusy) || selectedReflectIds.size === 0}
-                      onClick={() => void handleApplyReflection()}
+                      className="btn-secondary"
+                      style={{ padding: '5px 11px' }}
+                      disabled={Boolean(reflectBusy)}
+                      onClick={() => void handleAnalyzeReflection()}
                     >
-                      {reflectBusy === 'apply'
-                        ? '正在写入...'
-                        : `确认固化所选 (${selectedReflectIds.size})`}
+                      {reflectBusy === 'analyze'
+                        ? `重新挖掘中 (${reflectElapsedSec}s)...`
+                        : '重新挖掘经验'}
                     </button>
-                  )}
-                </div>
-
-                {mission.reflection.accepted.length === 0 ? (
-                  <p style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)', marginTop: 8 }}>
-                    本次会话未发现尚未覆盖的新增防呆规则（已有规则均在下方剔除列表中标注）。
-                  </p>
-                ) : (
-                  <div className="workstream-list">
-                    {mission.reflection.accepted.map((item) => {
-                      const checked = selectedReflectIds.has(item.id);
-                      return (
-                        <div key={item.id} className="workstream-row">
-                          <div className="workstream-row-head">
-                            <label className="checkbox-row" style={{ marginTop: 0 }}>
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() =>
-                                  setSelectedReflectIds((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(item.id)) next.delete(item.id);
-                                    else next.add(item.id);
-                                    return next;
-                                  })
-                                }
-                              />
-                              <strong className="workstream-title">{item.problem}</strong>
-                            </label>
-                            <span className="workstream-meta mono">
-                              {formatReflectTargetLabel(item.targetKind)}
-                              {item.applied ? ' · 已固化' : ''}
-                            </span>
-                          </div>
-
-                          {item.failureExample && (
-                            <p
-                              className="workstream-goal"
-                              style={{ color: 'var(--text-muted)', marginBottom: 6 }}
-                            >
-                              触发证据: <code className="mono">{item.failureExample}</code>
-                            </p>
-                          )}
-
-                          <textarea
-                            aria-label={`编辑待固化规则 ${item.problem}`}
-                            className="textarea-input mono"
-                            style={{ minHeight: 68, fontSize: 'var(--text-sm)' }}
-                            value={reflectDrafts[item.id] ?? item.proposedContent}
-                            onChange={(e) =>
-                              setReflectDrafts((prev) => ({
-                                ...prev,
-                                [item.id]: e.target.value,
-                              }))
-                            }
-                          />
-                        </div>
-                      );
-                    })}
                   </div>
-                )}
-              </section>
 
-              {mission.reflection.structuralBacklog.length > 0 && (
-                <section className="docs-section">
-                  <h3 className="spec-subhead">
-                    结构化工具杠杆待办 (Build the Lever Backlog ·{' '}
-                    {mission.reflection.structuralBacklog.length})
-                  </h3>
-                  <ul className="step-criteria-list" style={{ color: 'var(--text-primary)' }}>
-                    {mission.reflection.structuralBacklog.map((b, idx) => (
-                      <li key={idx} style={{ marginBottom: 6 }}>
-                        <strong>{b.checkIdea}</strong>: {b.rationale}
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              )}
+                  <section className="docs-section" style={{ paddingTop: 4 }}>
+                    <div className="docs-section-title-row">
+                      <div>
+                        <h3 className="spec-subhead" style={{ marginBottom: 0 }}>
+                          {allApplied
+                            ? `已结构化固化的长效经验 (${appliedCount} 条已生效)`
+                            : appliedCount > 0
+                              ? `长效防呆经验审批 (${pendingCount} 条待固化 · ${appliedCount} 条已生效)`
+                              : `待审批固化的长效经验 (${acceptedItems.length} 条)`}
+                        </h3>
+                        {allApplied && (
+                          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)', marginTop: 2 }}>
+                            以下规则已全部落盘生效；如需修订文本，勾选对应条目编辑后可再次覆盖同步。
+                          </div>
+                        )}
+                      </div>
 
-              {mission.reflection.rejected.length > 0 && (
-                <section className="docs-section" style={{ borderBottom: 'none' }}>
-                  <h3 className="spec-subhead">
-                    已过滤剔除的短期噪音与重复项 ({mission.reflection.rejected.length})
-                  </h3>
-                  <table className="docs-table">
-                    <thead>
-                      <tr>
-                        <th>会话现象</th>
-                        <th>剔除原因 (6 个月耐久性过滤)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {mission.reflection.rejected.map((r, idx) => (
-                        <tr key={idx}>
-                          <td>{r.finding}</td>
-                          <td style={{ color: 'var(--text-muted)' }}>{r.reason}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </section>
-              )}
-            </>
+                      {acceptedItems.length > 0 && (!allApplied || selectedReflectIds.size > 0) && (
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ padding: '6px 13px', fontSize: 'var(--text-sm)' }}
+                          disabled={Boolean(reflectBusy) || selectedReflectIds.size === 0}
+                          onClick={() => void handleApplyReflection()}
+                        >
+                          {reflectBusy === 'apply'
+                            ? '正在写入...'
+                            : allApplied
+                              ? `覆盖同步所选 (${selectedReflectIds.size})`
+                              : `确认固化所选 (${selectedReflectIds.size})`}
+                        </button>
+                      )}
+                    </div>
+
+                    {acceptedItems.length === 0 ? (
+                      <p
+                        style={{
+                          fontSize: 'var(--text-sm)',
+                          color: 'var(--text-muted)',
+                          marginTop: 8,
+                        }}
+                      >
+                        本次会话未发现尚未覆盖的新增防呆规则（已有规则均在下方剔除列表中标注）。
+                      </p>
+                    ) : (
+                      <div className="workstream-list">
+                        {acceptedItems.map((item) => {
+                          const checked = selectedReflectIds.has(item.id);
+                          return (
+                            <div key={item.id} className="workstream-row">
+                              <div className="workstream-row-head">
+                                <label className="checkbox-row" style={{ marginTop: 0 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setSelectedReflectIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(item.id)) next.delete(item.id);
+                                        else next.add(item.id);
+                                        return next;
+                                      })
+                                    }
+                                  />
+                                  <strong className="workstream-title">{item.problem}</strong>
+                                </label>
+                                <span className="workstream-meta mono">
+                                  {formatReflectTargetLabel(item.targetKind)}
+                                  {item.applied && (
+                                    <span
+                                      className="status-text is-pass"
+                                      style={{ marginLeft: 8 }}
+                                    >
+                                      ✓ 已写入生效
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+
+                              {item.failureExample && (
+                                <p
+                                  className="workstream-goal"
+                                  style={{ color: 'var(--text-muted)', marginBottom: 6 }}
+                                >
+                                  触发证据: <code className="mono">{item.failureExample}</code>
+                                </p>
+                              )}
+
+                              <textarea
+                                aria-label={`编辑待固化规则 ${item.problem}`}
+                                className="textarea-input mono"
+                                style={{ minHeight: 62, fontSize: 'var(--text-sm)' }}
+                                value={reflectDrafts[item.id] ?? item.proposedContent}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setReflectDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: val,
+                                  }));
+                                  if (item.applied && !selectedReflectIds.has(item.id)) {
+                                    setSelectedReflectIds((prev) => new Set(prev).add(item.id));
+                                  }
+                                }}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+
+                  {mission.reflection.structuralBacklog.length > 0 && (
+                    <section className="docs-section">
+                      <h3 className="spec-subhead">
+                        结构化工具杠杆待办 (Build the Lever Backlog ·{' '}
+                        {mission.reflection.structuralBacklog.length})
+                      </h3>
+                      <ul className="step-criteria-list" style={{ color: 'var(--text-primary)' }}>
+                        {mission.reflection.structuralBacklog.map((b, idx) => (
+                          <li key={idx} style={{ marginBottom: 6 }}>
+                            <strong>{b.checkIdea}</strong>: {b.rationale}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+
+                  {mission.reflection.rejected.length > 0 && (
+                    <section className="docs-section" style={{ borderBottom: 'none' }}>
+                      <h3 className="spec-subhead">
+                        已过滤剔除的短期噪音与重复项 ({mission.reflection.rejected.length})
+                      </h3>
+                      <table className="docs-table">
+                        <thead>
+                          <tr>
+                            <th>会话现象</th>
+                            <th>剔除原因 (6 个月耐久性过滤)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {mission.reflection.rejected.map((r, idx) => (
+                            <tr key={idx}>
+                              <td>{r.finding}</td>
+                              <td style={{ color: 'var(--text-muted)' }}>{r.reason}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </section>
+                  )}
+                </>
+              );
+            })()
           )}
         </div>
       )}

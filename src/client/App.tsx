@@ -400,7 +400,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveModal('skills')}
             disabled={!settings}
           >
-            Skills ({skills.filter((s) => s.enabled).length})
+            {settings ? `Skills (${skills.filter((s) => s.enabled).length})` : 'Skills'}
           </button>
           <button
             type="button"

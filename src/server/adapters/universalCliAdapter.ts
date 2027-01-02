@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import type { AdapterHealth, WorkerProfile } from '../../shared/types.js';
 import { probeCommand, resolveBinaryPath } from './codexAdapter.js';
 import { resolveMacJavaHomeEnv } from './agyAdapter.js';
+import { safeWriteStdin, terminateProcessTree } from './processUtils.js';
 import type {
   WorkerAdapter,
   WorkerCallbacks,
@@ -215,13 +216,7 @@ export class UniversalCliWorkerAdapter implements WorkerAdapter {
         let settled = false;
 
         const killGroup = () => {
-          if (child.pid) {
-            try {
-              process.kill(-child.pid, 'SIGTERM');
-            } catch {
-              child.kill('SIGTERM');
-            }
-          }
+          terminateProcessTree(child);
         };
 
         const timer = setTimeout(() => {
@@ -235,16 +230,18 @@ export class UniversalCliWorkerAdapter implements WorkerAdapter {
         };
         options.signal?.addEventListener('abort', onAbort, { once: true });
 
-        if (this.profile.promptMode === 'stdin') {
-          child.stdin.write(options.prompt);
-        }
-        child.stdin.end();
+        safeWriteStdin(
+          child,
+          this.profile.promptMode === 'stdin' ? options.prompt : undefined
+        );
 
         const handleGenericJsonlLine = (rawLine: string) => {
           const clean = stripAnsiCodes(rawLine).trim();
           if (!clean) return;
           if (!clean.startsWith('{')) {
-            cleanStdout += `${clean}\n`;
+            if (cleanStdout.length < 96_000) {
+              cleanStdout += `${clean}\n`;
+            }
             return;
           }
           try {
@@ -312,6 +309,9 @@ export class UniversalCliWorkerAdapter implements WorkerAdapter {
               lineBuffer = lineBuffer.slice(nl + 1);
               handleGenericJsonlLine(line);
               nl = lineBuffer.indexOf('\n');
+            }
+            if (lineBuffer.length > 512_000) {
+              lineBuffer = lineBuffer.slice(-64_000);
             }
             return;
           }

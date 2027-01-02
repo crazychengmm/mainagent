@@ -11,6 +11,10 @@ import {
   parseAgyStreamJsonLine,
 } from '../src/server/adapters/agyAdapter.js';
 import {
+  safeWriteStdin,
+  terminateProcessTree,
+} from '../src/server/adapters/processUtils.js';
+import {
   parseCodexJsonlLine,
   stripShellWrapper,
 } from '../src/server/adapters/codexAdapter.js';
@@ -41,7 +45,12 @@ import {
 } from '../src/server/harness/sensorAndGuardrail.js';
 import { WorktreeManager } from '../src/server/harness/worktreeManager.js';
 import { CommercialLlmClient } from '../src/server/llm/commercialLlmClient.js';
+import {
+  areChangedFilesWithinStepScope,
+  canFastTrackDeterministicAcceptance,
+} from '../src/server/orchestrator/commanderBrain.js';
 import { MissionOrchestrator } from '../src/server/orchestrator/missionOrchestrator.js';
+import { WorkerSlotSemaphore } from '../src/server/orchestrator/workerSemaphore.js';
 import { SkillStore } from '../src/server/skills/skillStore.js';
 import { MissionStore } from '../src/server/store/missionStore.js';
 import { DEFAULT_HARNESS_CONFIG, SettingsStore } from '../src/server/store/settingsStore.js';
@@ -1960,6 +1969,164 @@ if (n === 1) {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   }, 15_000);
+});
+
+describe('Bounded Worker Concurrency Semaphore, Deterministic Fast-Pass Acceptance & Process SIGKILL Escalation', () => {
+  it('enforces maxConcurrentWorkers FIFO queueing and supports clean cancellation of queued waiters', async () => {
+    let dynamicLimit = 2;
+    const sem = new WorkerSlotSemaphore(() => dynamicLimit);
+
+    const release1 = await sem.acquire('m-1');
+    const release2 = await sem.acquire('m-2');
+    expect(sem.activeCount).toBe(2);
+    expect(sem.queuedCount).toBe(0);
+
+    const order: string[] = [];
+    let queuedInfo3: { position: number; activeCount: number; limit: number } | undefined;
+    const ac3 = new AbortController();
+    const p3 = sem.acquire('m-3', ac3.signal, (info) => {
+      queuedInfo3 = info;
+    });
+
+    const ac4 = new AbortController();
+    const p4 = sem.acquire('m-4', ac4.signal).then((rel) => {
+      order.push('m-4-acquired');
+      return rel;
+    });
+
+    // Wait a microtask so waiters are registered
+    await new Promise((r) => setTimeout(r, 15));
+    expect(queuedInfo3).toEqual({ position: 1, activeCount: 2, limit: 2 });
+    expect(sem.queuedCount).toBe(2);
+
+    // Abort m-3 while it is queued -> must reject immediately and leave m-4 first in line!
+    ac3.abort();
+    await expect(p3).rejects.toThrow(/排队等待已被用户暂停或取消/);
+    expect(sem.queuedCount).toBe(1);
+    expect(sem.activeCount).toBe(2);
+
+    // Release m-1 -> m-4 immediately acquires the freed slot!
+    release1();
+    const release4 = await p4;
+    expect(order).toEqual(['m-4-acquired']);
+    expect(sem.activeCount).toBe(2);
+    expect(sem.queuedCount).toBe(0);
+
+    release2();
+    release4();
+    expect(sem.activeCount).toBe(0);
+    dynamicLimit = 3;
+  });
+
+  it('fast-tracks green TDD steps deterministically when files match targetFiles + companion tests, and falls back to LLM judge on out-of-scope edits', () => {
+    expect(
+      areChangedFilesWithinStepScope(
+        ['src/auth/jwt.ts', 'tests/jwt.test.ts'],
+        ['src/auth/jwt.ts']
+      )
+    ).toBe(true);
+
+    // Unexpected edit outside targetFiles must NOT fast-track so Commander LLM Judge inspects blast radius
+    expect(
+      areChangedFilesWithinStepScope(
+        ['src/auth/jwt.ts', 'package.json'],
+        ['src/auth/jwt.ts']
+      )
+    ).toBe(false);
+
+    const greenVerification = {
+      command: 'npm test',
+      exitCode: 0,
+      stdout: 'PASS',
+      stderr: '',
+      durationMs: 120,
+    };
+    const greenSensors = {
+      passed: true,
+      checks: [{ name: 'Diff Hygiene', passed: true, detail: 'ok' }],
+      revertedProtectedFiles: [],
+    };
+
+    expect(
+      canFastTrackDeterministicAcceptance({
+        fastTrackEnabled: true,
+        workerSuccess: true,
+        sensorReport: greenSensors,
+        verification: greenVerification,
+        diff: {
+          isGitRepo: true,
+          files: [{ path: 'src/math.ts', status: 'modified' }],
+          unifiedDiff: '+export const sum = (a, b) => a + b;',
+          capturedAt: '',
+        },
+        targetFiles: ['src/math.ts'],
+      })
+    ).toBe(true);
+
+    // Missing verificationCommand -> must NOT fast-track
+    expect(
+      canFastTrackDeterministicAcceptance({
+        fastTrackEnabled: true,
+        workerSuccess: true,
+        sensorReport: greenSensors,
+        verification: undefined,
+        diff: {
+          isGitRepo: true,
+          files: [{ path: 'src/math.ts', status: 'modified' }],
+          unifiedDiff: '+export const sum = (a, b) => a + b;',
+          capturedAt: '',
+        },
+        targetFiles: ['src/math.ts'],
+      })
+    ).toBe(false);
+
+    // Disabled flag -> must NOT fast-track
+    expect(
+      canFastTrackDeterministicAcceptance({
+        fastTrackEnabled: false,
+        workerSuccess: true,
+        sensorReport: greenSensors,
+        verification: greenVerification,
+        diff: {
+          isGitRepo: true,
+          files: [{ path: 'src/math.ts', status: 'modified' }],
+          unifiedDiff: '+export const sum = (a, b) => a + b;',
+          capturedAt: '',
+        },
+        targetFiles: ['src/math.ts'],
+      })
+    ).toBe(false);
+  });
+
+  it('escalates SIGTERM to SIGKILL for stubborn subprocesses and absorbs early-exit stdin EPIPE errors', async () => {
+    const { spawn } = await import('node:child_process');
+
+    // 1. Subprocess exits immediately without reading stdin -> safeWriteStdin must not throw unhandled EPIPE
+    const quickExit = spawn(process.execPath, ['-e', 'process.exit(0)'], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    await new Promise((r) => quickExit.once('close', r));
+    expect(() => safeWriteStdin(quickExit, 'large prompt after close'.repeat(500))).not.toThrow();
+
+    // 2. Subprocess traps and ignores SIGTERM -> terminateProcessTree escalates to SIGKILL after graceMs
+    const stubborn = spawn(
+      process.execPath,
+      ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'],
+      {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        detached: true,
+      }
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const closedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve) => {
+        stubborn.once('close', (code, signal) => resolve({ code, signal }));
+      }
+    );
+    terminateProcessTree(stubborn, 120);
+    const closed = await closedPromise;
+    expect(closed.signal).toBe('SIGKILL');
+  });
 });
 
 async function waitForMissionStatus(

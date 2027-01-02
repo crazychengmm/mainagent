@@ -201,8 +201,8 @@ export const SessionFleetModal: React.FC<SessionFleetModalProps> = ({
           </button>
         </div>
 
-        <div className="modal-body">
-          <div className="token-summary-grid">
+        <div className="fleet-modal-body">
+          <div className="token-summary-grid" style={{ padding: '10px 0' }}>
             <div className="token-metric-cell">
               <div className="token-metric-label">活跃会话总数</div>
               <div className="token-metric-value tabular">{activeMissions.length}</div>
@@ -394,7 +394,7 @@ export const SessionFleetModal: React.FC<SessionFleetModalProps> = ({
               当前筛选条件下没有会话记录。
             </p>
           ) : (
-            <div style={{ overflowX: 'auto' }}>
+            <div className="fleet-table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>

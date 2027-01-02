@@ -356,7 +356,7 @@ export const CommanderConversationPane: React.FC<CommanderConversationPaneProps>
     <section className="chat-pane" aria-label="指挥官多轮对话室">
       <div className="chat-pane-header">
         <div style={{ minWidth: 0, flex: 1 }}>
-          <h1 className="chat-pane-title">
+          <h1 className="chat-pane-title" title={mission ? mission.title : undefined}>
             {mission ? mission.title : '与指挥官开启多轮研发研判'}
           </h1>
           <div className="chat-pane-subtitle">

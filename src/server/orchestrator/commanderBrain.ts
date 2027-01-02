@@ -336,9 +336,21 @@ export class CommanderBrain {
     const existingSpecBlock = params.currentSpec
       ? `=== 当前动态需求规格书 (Spec v${params.currentSpec.version}) ===\n${JSON.stringify(
           {
+            playbook: params.currentSpec.playbook,
+            complexityTier: params.currentSpec.complexityTier,
             problemAndGoal: params.currentSpec.problemAndGoal,
+            dataShapesAndContracts: params.currentSpec.dataShapesAndContracts,
             confirmedDecisions: params.currentSpec.confirmedDecisions,
             technicalDesign: params.currentSpec.technicalDesign,
+            workstreams: params.currentSpec.workstreams?.map((w) => ({
+              id: w.id,
+              title: w.title,
+              dependsOnIds: w.dependsOnIds,
+              canParallelize: w.canParallelize,
+              targetFiles: w.targetFiles,
+              goalAndScope: w.goalAndScope,
+              verificationPlan: w.verificationPlan,
+            })),
             edgeCasesAndConstraints: params.currentSpec.edgeCasesAndConstraints,
             openQuestions: params.currentSpec.openQuestions,
           },
@@ -500,6 +512,7 @@ export class CommanderBrain {
       'multi_phase_epic',
       'investigation',
       'perf',
+      'hillclimb',
     ]);
     const playbook: PlaybookKind =
       typeof rawSpec.playbook === 'string' && validPlaybooks.has(rawSpec.playbook as PlaybookKind)
@@ -538,7 +551,7 @@ export class CommanderBrain {
       }
     }
 
-    const parsedWorkstreams: DecomposedWorkstream[] = Array.isArray(rawSpec.workstreams)
+    const rawParsedWorkstreams: DecomposedWorkstream[] = Array.isArray(rawSpec.workstreams)
       ? rawSpec.workstreams
           .map((item, idx): DecomposedWorkstream | null => {
             const rec = item as Record<string, unknown>;
@@ -572,7 +585,16 @@ export class CommanderBrain {
             };
           })
           .filter((w): w is DecomposedWorkstream => w !== null)
-      : params.currentSpec?.workstreams ?? [];
+      : [];
+
+    const parsedWorkstreams: DecomposedWorkstream[] =
+      rawParsedWorkstreams.length > 0
+        ? rawParsedWorkstreams
+        : existingSpawnMap.size > 0
+          ? params.currentSpec?.workstreams ?? []
+          : Array.isArray(rawSpec.workstreams)
+            ? []
+            : params.currentSpec?.workstreams ?? [];
 
     const complexityTier: TaskComplexityTier =
       typeof rawSpec.complexityTier === 'string' &&
@@ -910,6 +932,27 @@ export class CommanderBrain {
             combinedOut || '验证命令未通过但无标准输出',
           ],
           correctiveInstruction: `根据验证命令 \`${verification.command}\` 的报错输出定位并修复问题，直到该命令返回退出码 0。`,
+        },
+      };
+    }
+
+    if (
+      canFastTrackDeterministicAcceptance({
+        fastTrackEnabled: mission.config.harness.fastTrackGreenSteps !== false,
+        workerSuccess,
+        sensorReport,
+        verification,
+        diff,
+        targetFiles: step.targetFiles,
+      })
+    ) {
+      const changedList = diff.files.map((f) => f.path).slice(0, 6).join(', ');
+      return {
+        verdict: {
+          passed: true,
+          summary: `确定性门禁直通验收 (Fast-Pass)：传感器检查全绿，实跑验证命令 \`${verification!.command}\` 退出码为 0 (${verification!.durationMs}ms)，且变更文件 (${changedList}) 严格收敛于目标范围。`,
+          issues: [],
+          correctiveInstruction: '',
         },
       };
     }
@@ -1320,12 +1363,77 @@ export class CommanderBrain {
 
 function inferFallbackPlaybook(goal: string): PlaybookKind {
   const g = goal.toLowerCase();
+  if (/爬山|hillclimb/.test(g)) return 'hillclimb';
   if (/bug|报错|修复|异常|崩溃|故障|fix|error/.test(g)) return 'bug_fix';
   if (/重构|清理|解耦|迁移|refactor/.test(g)) return 'refactoring';
   if (/性能|耗时|内存|慢|延迟|压测|perf|benchmark/.test(g)) return 'perf';
   if (/排查|调研|分析|梳理|为什么|investigate/.test(g)) return 'investigation';
   if (/拆分|多阶段|史诗|全套|架构升级|epic|multi-phase/.test(g)) return 'multi_phase_epic';
   return 'feature';
+}
+
+export function areChangedFilesWithinStepScope(
+  changedFiles: string[],
+  targetFiles: string[]
+): boolean {
+  if (changedFiles.length === 0 || targetFiles.length === 0) {
+    return false;
+  }
+  const normalizedTargets = targetFiles
+    .map((t) => t.replace(/\\/g, '/').replace(/^\.\//, '').trim())
+    .filter(Boolean);
+  if (normalizedTargets.length === 0) {
+    return false;
+  }
+
+  const isCompanionTestFile = (relPath: string): boolean =>
+    /(^|\/)(tests?|__tests__)\/|\.(test|spec)\.[a-z0-9]+$/i.test(relPath);
+
+  return changedFiles.every((rawFile) => {
+    const norm = rawFile.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (!norm) return false;
+    if (isCompanionTestFile(norm)) return true;
+    const base = path.posix.basename(norm);
+    return normalizedTargets.some((target) => {
+      if (norm === target) return true;
+      if (target.endsWith('/') && norm.startsWith(target)) return true;
+      if (!target.includes('/') && base === target) return true;
+      return false;
+    });
+  });
+}
+
+export function canFastTrackDeterministicAcceptance(params: {
+  fastTrackEnabled: boolean;
+  workerSuccess: boolean;
+  sensorReport?: SensorReport;
+  verification?: VerificationRunResult;
+  diff: WorkspaceDiffReport;
+  targetFiles: string[];
+}): boolean {
+  if (!params.fastTrackEnabled || !params.workerSuccess) {
+    return false;
+  }
+  if (
+    params.sensorReport &&
+    (!params.sensorReport.passed || params.sensorReport.revertedProtectedFiles.length > 0)
+  ) {
+    return false;
+  }
+  if (
+    !params.verification ||
+    !params.verification.command.trim() ||
+    params.verification.exitCode !== 0
+  ) {
+    return false;
+  }
+  if (params.diff.files.length === 0) {
+    return false;
+  }
+  return areChangedFilesWithinStepScope(
+    params.diff.files.map((f) => f.path),
+    params.targetFiles
+  );
 }
 
 function pickFallbackAutoSkills(goal: string, enabledSkills: SkillItem[]): string[] {

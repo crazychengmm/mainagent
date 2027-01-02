@@ -7,6 +7,7 @@ import type {
   WorkspaceChangeFile,
   WorkspaceDiffReport,
 } from '../../shared/types.js';
+import { terminateProcessTree } from '../adapters/processUtils.js';
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -538,13 +539,7 @@ export async function runVerificationCommand(
     let settled = false;
 
     const killGroup = () => {
-      if (child.pid) {
-        try {
-          process.kill(-child.pid, 'SIGTERM');
-        } catch {
-          child.kill('SIGTERM');
-        }
-      }
+      terminateProcessTree(child);
     };
 
     const timer = setTimeout(() => {
@@ -704,7 +699,7 @@ async function execQuick(
     let stderr = '';
     let done = false;
     const timer = setTimeout(() => {
-      child.kill('SIGTERM');
+      terminateProcessTree(child, 1_000);
     }, timeoutMs);
     child.stdout.on('data', (d: Buffer) => {
       if (stdout.length < 180_000) stdout += d.toString('utf8');

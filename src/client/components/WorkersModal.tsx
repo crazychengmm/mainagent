@@ -40,6 +40,9 @@ export const WorkersModal: React.FC<WorkersModalProps> = ({
   const [setAsDefault, setSetAsDefault] = useState<boolean>(
     initial?.id === settings.defaultWorkerAdapter
   );
+  const [maxConcurrentWorkers, setMaxConcurrentWorkers] = useState<number>(
+    settings.maxConcurrentWorkers ?? 3
+  );
   const [testResult, setTestResult] = useState<string>('');
   const [testOk, setTestOk] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
@@ -103,8 +106,11 @@ export const WorkersModal: React.FC<WorkersModalProps> = ({
       const payload = buildPayload();
       const res = await api.saveWorkerProfile(payload);
       let nextSettings: AppSettings | undefined;
-      if (setAsDefault) {
-        nextSettings = await api.updateSettings({ defaultWorkerAdapter: res.profile.id });
+      if (setAsDefault || maxConcurrentWorkers !== settings.maxConcurrentWorkers) {
+        nextSettings = await api.updateSettings({
+          ...(setAsDefault ? { defaultWorkerAdapter: res.profile.id } : {}),
+          maxConcurrentWorkers,
+        });
       }
       onUpdated({
         profiles: res.profiles,
@@ -324,14 +330,47 @@ export const WorkersModal: React.FC<WorkersModalProps> = ({
             />
           </div>
 
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={setAsDefault}
-              onChange={(e) => setSetAsDefault(e.target.checked)}
-            />
-            <span>将该执行器设为新建任务的默认被指挥角色</span>
-          </label>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 14,
+              marginTop: 10,
+            }}
+          >
+            <label className="checkbox-row" style={{ marginTop: 0 }}>
+              <input
+                type="checkbox"
+                checked={setAsDefault}
+                onChange={(e) => setSetAsDefault(e.target.checked)}
+              />
+              <span>将该执行器设为新建任务的默认被指挥角色</span>
+            </label>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <label
+                htmlFor="max-concurrent-workers"
+                style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}
+              >
+                全局最大并发 CLI 槽位:
+              </label>
+              <select
+                id="max-concurrent-workers"
+                className="select-input tabular"
+                style={{ width: 92, padding: '5px 8px', fontSize: 'var(--text-sm)' }}
+                value={maxConcurrentWorkers}
+                onChange={(e) => setMaxConcurrentWorkers(Number(e.target.value))}
+              >
+                {[1, 2, 3, 4, 5, 6, 8].map((n) => (
+                  <option key={n} value={n}>
+                    {n} 路并发
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
 
           {testResult && (
             <p

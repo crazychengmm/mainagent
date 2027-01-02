@@ -59,6 +59,7 @@ export const HarnessControlView: React.FC<HarnessControlViewProps> = ({
   const [optUseWorktree, setOptUseWorktree] = useState(harness.useGitWorktree);
   const [optSensors, setOptSensors] = useState(harness.enableBackpressureSensors);
   const [optBreaker, setOptBreaker] = useState(harness.enableDoomLoopBreaker);
+  const [optFastTrack, setOptFastTrack] = useState(harness.fastTrackGreenSteps !== false);
   const [hcElapsedSec, setHcElapsedSec] = useState(0);
 
   const [agentsMdText, setAgentsMdText] = useState('');
@@ -74,6 +75,7 @@ export const HarnessControlView: React.FC<HarnessControlViewProps> = ({
     setOptUseWorktree(mission.config.harness.useGitWorktree);
     setOptSensors(mission.config.harness.enableBackpressureSensors);
     setOptBreaker(mission.config.harness.enableDoomLoopBreaker);
+    setOptFastTrack(mission.config.harness.fastTrackGreenSteps !== false);
     if (mission.hillclimb) {
       setHcMetricName(mission.hillclimb.config.metricName);
       setHcMetricUnit(mission.hillclimb.config.metricUnit);
@@ -856,6 +858,22 @@ export const HarnessControlView: React.FC<HarnessControlViewProps> = ({
           </label>
         </div>
 
+        <label className="checkbox-row" style={{ marginTop: 0, marginBottom: 16 }}>
+          <input
+            type="checkbox"
+            disabled={!isEditable}
+            checked={optFastTrack}
+            onChange={(e) => {
+              const next = e.target.checked;
+              setOptFastTrack(next);
+              void updateHarnessPatch({ fastTrackGreenSteps: next });
+            }}
+          />
+          <span style={{ color: 'var(--text-primary)' }}>
+            开启确定性绿灯步骤直通验收 (Fast-Pass: 传感器 + 实跑测试全绿且文件范围收敛时免除冗余大模型验收调用)
+          </span>
+        </label>
+
         <div className="two-col-fields">
           <div className="field-group">
             <label className="field-label">
@@ -1002,7 +1020,7 @@ const HillclimbTrajectorySvg: React.FC<{ state: HillclimbRunState }> = ({ state 
             p.verdict === 'kept'
               ? 'var(--state-pass)'
               : p.verdict === 'reverted'
-                ? 'var(--bg-surface)'
+                ? 'var(--bg-sheet)'
                 : 'var(--accent)';
           const stroke =
             p.verdict === 'kept'

@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import type { AdapterHealth, WorkerProfile } from '../../shared/types.js';
+import { resolveMacJavaHomeEnv } from './agyAdapter.js';
 import { probeCommand, resolveBinaryPath } from './codexAdapter.js';
+import { safeWriteStdin, terminateProcessTree } from './processUtils.js';
 import type {
   WorkerAdapter,
   WorkerCallbacks,
@@ -58,6 +60,17 @@ export class ClaudeWorkerAdapter implements WorkerAdapter {
   }
 
   async run(options: WorkerRunOptions, callbacks?: WorkerCallbacks): Promise<WorkerRunResult> {
+    const binaryPath = await resolveBinaryPath(this.executable);
+    if (!binaryPath) {
+      return {
+        success: false,
+        exitCode: 127,
+        finalMessage: `找不到 Claude Code CLI 可执行文件 "${this.executable}"，请在「执行器中心」配置完整路径或确认其已加入 PATH`,
+        commandsRun: 0,
+        stderr: `Executable not found: ${this.executable}`,
+      };
+    }
+
     const args: string[] = ['-p', '--permission-prompts', 'none'];
 
     if (options.outputSchema) {
@@ -84,11 +97,12 @@ export class ClaudeWorkerAdapter implements WorkerAdapter {
     }
 
     const timeoutMs = options.timeoutMs ?? 600_000;
+    const javaEnv = await resolveMacJavaHomeEnv();
 
     return new Promise<WorkerRunResult>((resolve) => {
-      const child = spawn(this.executable, args, {
+      const child = spawn(binaryPath, args, {
         cwd: options.workspacePath,
-        env: { ...process.env, TERM: 'xterm-256color', ...this.envVars },
+        env: { ...process.env, ...javaEnv, TERM: 'xterm-256color', ...this.envVars },
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,
       });
@@ -103,13 +117,7 @@ export class ClaudeWorkerAdapter implements WorkerAdapter {
       let settled = false;
 
       const killProcessGroup = () => {
-        if (child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGTERM');
-          } catch {
-            child.kill('SIGTERM');
-          }
-        }
+        terminateProcessTree(child);
       };
 
       const timer = setTimeout(() => {
@@ -123,8 +131,7 @@ export class ClaudeWorkerAdapter implements WorkerAdapter {
       };
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
-      child.stdin.write(options.prompt);
-      child.stdin.end();
+      safeWriteStdin(child, options.prompt);
 
       const extractUsage = (u: Record<string, unknown> | undefined) => {
         if (!u) return;
@@ -190,7 +197,9 @@ export class ClaudeWorkerAdapter implements WorkerAdapter {
       child.stdout.on('data', (chunk: Buffer) => {
         const str = chunk.toString('utf8');
         if (options.outputSchema) {
-          rawStdout += str;
+          if (rawStdout.length < 512_000) {
+            rawStdout += str;
+          }
           return;
         }
         stdoutBuffer += str;
@@ -200,6 +209,9 @@ export class ClaudeWorkerAdapter implements WorkerAdapter {
           stdoutBuffer = stdoutBuffer.slice(idx + 1);
           handleStreamLine(line);
           idx = stdoutBuffer.indexOf('\n');
+        }
+        if (stdoutBuffer.length > 512_000) {
+          stdoutBuffer = stdoutBuffer.slice(-64_000);
         }
       });
 

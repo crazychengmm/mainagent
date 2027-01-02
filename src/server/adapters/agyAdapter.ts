@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AdapterHealth, WorkerProfile } from '../../shared/types.js';
 import { probeCommand, resolveBinaryPath } from './codexAdapter.js';
+import { safeWriteStdin, terminateProcessTree } from './processUtils.js';
 import type {
   WorkerAdapter,
   WorkerCallbacks,
@@ -422,13 +423,7 @@ export class AgyWorkerAdapter implements WorkerAdapter {
         let settled = false;
 
         const killProcessGroup = () => {
-          if (child.pid) {
-            try {
-              process.kill(-child.pid, 'SIGTERM');
-            } catch {
-              child.kill('SIGTERM');
-            }
-          }
+          terminateProcessTree(child);
         };
 
         const timer = setTimeout(() => {
@@ -449,11 +444,7 @@ export class AgyWorkerAdapter implements WorkerAdapter {
             content: options.prompt,
           },
         });
-        child.stdin.on('error', () => {
-          // Ignore EPIPE if process exits early with argument/auth error
-        });
-        child.stdin.write(`${stdinEnvelope}\n`);
-        child.stdin.end();
+        safeWriteStdin(child, `${stdinEnvelope}\n`);
 
         const handleLine = (line: string) => {
           const parsed = parseAgyStreamJsonLine(line, options.workspacePath);
@@ -505,6 +496,9 @@ export class AgyWorkerAdapter implements WorkerAdapter {
             stdoutBuffer = stdoutBuffer.slice(nl + 1);
             handleLine(line);
             nl = stdoutBuffer.indexOf('\n');
+          }
+          if (stdoutBuffer.length > 512_000) {
+            stdoutBuffer = stdoutBuffer.slice(-64_000);
           }
         });
 

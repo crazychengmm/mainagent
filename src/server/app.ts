@@ -55,6 +55,7 @@ const HarnessPatchSchema = z
     freshContextPerStep: z.boolean().optional(),
     injectAgentsMd: z.boolean().optional(),
     enableBackpressureSensors: z.boolean().optional(),
+    fastTrackGreenSteps: z.boolean().optional(),
     customSensorCommands: z.array(z.string()).optional(),
     protectedPaths: z.array(z.string()).optional(),
     enableDoomLoopBreaker: z.boolean().optional(),
@@ -96,6 +97,7 @@ const SettingsUpdateSchema = z.object({
   defaultSkillMode: z.enum(['auto', 'manual']).optional(),
   defaultExecutionPace: z.enum(['auto_all', 'step_by_step']).optional(),
   defaultMaxRetriesPerStep: z.number().int().min(0).max(5).optional(),
+  maxConcurrentWorkers: z.number().int().min(1).max(8).optional(),
   reuseWorkerSessionOnRetry: z.boolean().optional(),
   workerModel: z.string().optional(),
   defaultHarness: HarnessPatchSchema,
@@ -958,7 +960,8 @@ export function createCodeAgentApp(options?: {
       return;
     }
     const message = err instanceof Error ? err.message : '服务器内部错误';
-    res.status(400).json({ error: message });
+    const status = message.startsWith('找不到') ? 404 : 400;
+    res.status(status).json({ error: message });
   });
 
   return {
